@@ -24,23 +24,61 @@ def run(args, source=None):
     return result.stdout
 
 
-def encode(instruction, bits):
-    if (not re.match(r"^(?:\{[a-zA-Z0-9]+\}\s*)*[a-zA-Z]", instruction)
-            or any(c in instruction for c in '\r\n;#"\\=')
-            or "/*" in instruction or re.match(r"^\w+\s*:", instruction)):
-        raise ValueError("Enter one Intel-syntax instruction on a single line.")
+def check(source):
+    """Reject command-line input that is not plain instructions separated by ';'."""
+    pieces = [re.sub(r"^\s*(?:[\w.$]+:\s*)+", "", piece).strip() for piece in source.split(";")]
+    if (any(c in source for c in '\r\n#"\\=') or "/*" in source or not any(pieces)
+            or not all(re.match(r"^(?:\{[a-zA-Z0-9]+\}\s*)*[a-zA-Z]", p) for p in pieces if p)):
+        raise ValueError("Enter Intel-syntax instructions separated by ';'. "
+                         "Use -f for a file with comments or directives.")
+
+
+def build(source, bits):
+    """Assemble source. Return the .text bytes and objdump's disassembly of them."""
     with tempfile.TemporaryDirectory() as folder:
-        obj = Path(folder) / "instruction.o"
-        raw = Path(folder) / "instruction.bin"
-        source = f".intel_syntax noprefix\n.text\n.code{bits}\n{instruction}\n"
-        run(["as", "--64" if bits == 64 else "--32", "-o", obj, "-"], source)
+        obj = Path(folder) / "code.o"
+        raw = Path(folder) / "code.bin"
+        run(["as", "--64" if bits == 64 else "--32", "-o", obj, "-"],
+            f".intel_syntax noprefix\n.text\n.code{bits}\n{source}\n")
         if re.search(r"^\s*[0-9a-fA-F]+\s+R_", run(["objdump", "-r", obj]), re.M):
-            raise ValueError("The address needs a linker. Use a known displacement, e.g. jmp .+7.")
+            raise ValueError("The address needs a linker. Use a label in the same code "
+                             "or a known displacement, e.g. jmp .+7.")
         run(["objcopy", "-O", "binary", "-j", ".text", obj, raw])
+        listing = run(["objdump", "-d", "-z", "-j", ".text", "--insn-width=15",
+                       "-M", "intel,i8086" if bits == 16 else "intel", obj])
         data = raw.read_bytes()
-        if not 1 <= len(data) <= 15:
-            raise ValueError("Expected one x86 instruction (1–15 bytes).")
-        return data
+    if not data:
+        raise ValueError("Nothing to assemble.")
+    return data, listing
+
+
+def assemble(instructions, bits):
+    return build("\n".join(instructions), bits)[0]
+
+
+def disassembly(listing):
+    """Rows of (offset, bytes, text) for instructions and (None, label, None) for labels."""
+    rows = []
+    for line in listing.splitlines():
+        label = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
+        insn = re.match(r"^\s*([0-9a-f]+):\t([0-9a-f ]+?)\s*(?:\t(.*))?$", line)
+        if label and not re.search(r"^\.text$|[-+]0x", label.group(1)):
+            rows.append((None, label.group(1), None))
+        elif insn:
+            rows.append((int(insn.group(1), 16), bytes.fromhex(insn.group(2)),
+                         re.sub(r"\s+", " ", insn.group(3) or "").strip()))
+    return rows
+
+
+def statements(source):
+    """The instructions in source, without comments, labels or directives."""
+    out = []
+    for line in source.splitlines():
+        for piece in line.split("#", 1)[0].split(";"):
+            piece = re.sub(r"^\s*(?:[\w.$]+:\s*)+", "", piece).strip()
+            if piece and not piece.startswith("."):
+                out.append(piece)
+    return out
 
 
 def describe(data, bits):
@@ -49,6 +87,240 @@ def describe(data, bits):
         src, dst = (operands >> 3) & 7, operands & 7
         print(f"  {opcode:02X}  {BINARY[opcode].upper()} with a 32-bit source register")
         print(f"  {operands:02X}  11 | {src:03b} | {dst:03b}  =  register mode | source {REGS[src]} | destination {REGS[dst]}")
+
+
+GPRS = [("rax", "eax", "ax", "al"), ("rcx", "ecx", "cx", "cl"),
+        ("rdx", "edx", "dx", "dl"), ("rbx", "ebx", "bx", "bl"),
+        ("rsp", "esp", "sp", "spl"), ("rbp", "ebp", "bp", "bpl"),
+        ("rsi", "esi", "si", "sil"), ("rdi", "edi", "di", "dil")] + [
+        (f"r{n}", f"r{n}d", f"r{n}w", f"r{n}b") for n in range(8, 16)]
+SIZES = (64, 32, 16, 8)
+REGISTERS = {name: (index, SIZES[k]) for index, names in enumerate(GPRS)
+             for k, name in enumerate(names)}
+NO_FLAGS = {"mov", "movabs", "lea", "push", "pop"}
+
+
+def register(text, bits):
+    """Return (index, size) for a general-purpose register usable in this mode."""
+    found = REGISTERS.get(text.strip().lower())
+    if found and bits == 32 and (found[1] == 64 or found[0] >= 8
+                                 or (found[1] == 8 and found[0] >= 4)):
+        return None
+    return found
+
+
+def reg(index, size):
+    return GPRS[index][SIZES.index(size)]
+
+
+def number(text):
+    try:
+        return int(text.strip().replace("_", ""), 0)
+    except ValueError:
+        return None
+
+
+def fmt(value):
+    return str(value) if -256 < value < 256 else hex(value)
+
+
+def loads(index, value, bits):
+    """Ways to leave the whole register holding value. Each is (instructions, effects, note)."""
+    full = 64 if bits == 64 else 32
+    wide, r32 = reg(index, full), reg(index, 32)
+    signed = value - (1 << full) if value >> (full - 1) else value
+    fits32 = -2**31 <= signed < 2**31
+    zero = f"xor {r32}, {r32}"
+    out = []
+    if value < 1 << 32:
+        out.append(([f"mov {r32}, {fmt(value)}"], set(), ""))
+    if full == 64:
+        out.append(([f"mov {wide}, {fmt(signed)}" if fits32 else f"movabs {wide}, {fmt(value)}"], set(), ""))
+    if fits32:
+        out.append(([f"push {fmt(signed)}", f"pop {wide}"], {"stack"}, ""))
+    if value == 0:
+        out += [([zero], {"flags"}, ""), ([f"sub {r32}, {r32}"], {"flags"}, ""),
+                ([f"and {r32}, 0"], {"flags"}, "")]
+    if 0 < value < 256 and (bits == 64 or index < 4):
+        out.append(([zero, f"mov {reg(index, 8)}, {value}"], {"flags"}, ""))
+    if 256 <= value < 65536:
+        out.append(([zero, f"mov {reg(index, 16)}, {fmt(value)}"], {"flags"}, ""))
+    if value == 1:
+        out.append(([zero, f"inc {r32}"], {"flags"}, ""))
+    for width in sorted({32, full}):
+        if value == (1 << width) - 1:
+            out += [([f"or {reg(index, width)}, -1"], {"flags"}, ""),
+                    ([zero, f"dec {reg(index, width)}"], {"flags"}, "")]
+
+    # Build the constant without 00 bytes in the immediate.
+    size = 32 if value < 1 << 32 else 64
+    target, mask, raw = reg(index, size), (1 << size) - 1, value.to_bytes(size // 8, "little")
+    if 0 in raw and value:
+        inverted = value ^ mask
+        if 0 not in inverted.to_bytes(size // 8, "little"):
+            out.append(([f"mov {target}, {fmt(inverted)}", f"not {target}"], {"nullfree"}, ""))
+        elif size == 32:
+            key = int.from_bytes(bytes(0xfe if b == 0xff else 0xff for b in raw), "little")
+            out.append(([f"mov {target}, {fmt(value ^ key)}", f"xor {target}, {fmt(key)}"],
+                        {"flags", "nullfree"}, ""))
+        lead = len(raw) - len(raw.rstrip(b"\0"))
+        if lead:
+            shift = 8 * lead
+            out.append(([f"mov {target}, {fmt((value << shift | (1 << shift) - 1) & mask)}",
+                         f"shr {target}, {shift}"], {"flags", "nullfree"}, ""))
+    return out
+
+
+def candidates(instruction, bits):
+    """Instruction sequences with the same effect on the destination register."""
+    match = re.fullmatch(r"\s*([a-zA-Z]+)\s+([^,]+?)\s*,\s*(.+?)\s*", instruction)
+    if bits == 16 or not match:
+        return []
+    op, dst, src = match.group(1).lower(), match.group(2), match.group(3)
+    target, source, value = register(dst, bits), register(src, bits), number(src)
+    if not target:
+        return []
+    index, size = target
+    full = 64 if bits == 64 else 32
+
+    # A constant loaded into the whole register (32-bit writes zero-extend in 64-bit mode).
+    if size >= 32:
+        mask = (1 << size) - 1
+        if op in ("mov", "movabs") and value is not None:
+            return loads(index, value & mask, bits)
+        if op in ("xor", "sub") and source == target or op == "and" and value == 0:
+            return loads(index, 0, bits)
+        if op == "or" and value == -1:
+            return loads(index, mask, bits)
+
+    out = []
+    if op == "mov" and source and source[1] == size == full:
+        out += [([f"push {src}", f"pop {dst}"], {"stack"}, ""), ([f"lea {dst}, [{src}]"], set(), "")]
+    elif op == "mov" and source and size == source[1] == 32:
+        out.append(([f"lea {dst}, [{reg(source[0], 64)}]"], set(), ""))
+    if size >= 16 and value is not None:
+        if (op, value) in (("add", 1), ("sub", -1)):
+            out.append(([f"inc {dst}"], {"flags"}, "CF unchanged"))
+        if (op, value) in (("add", -1), ("sub", 1)):
+            out.append(([f"dec {dst}"], {"flags"}, "CF unchanged"))
+        if op in ("add", "sub") and value == 128:
+            out.append(([f"{'sub' if op == 'add' else 'add'} {dst}, -128"], {"flags"}, "CF differs"))
+        if op == "cmp" and value == 0:
+            out.append(([f"test {dst}, {dst}"], {"flags"}, "AF differs"))
+    return out
+
+
+def alternatives(instruction, bits):
+    """Assemble each candidate. Return rows of (instructions, bytes, notes), original first."""
+    op = instruction.split()[0].lower()
+    original_flags = op not in NO_FLAGS
+    rows, seen = [], set()
+    for lines, effects, note in [([instruction.strip()], {"original"} | ({"flags"} if original_flags else set()), "")] + candidates(instruction, bits):
+        try:
+            data = assemble(lines, bits)
+        except ValueError:
+            continue
+        if data in seen or "nullfree" in effects and 0 in data:
+            continue
+        seen.add(data)
+        notes = []
+        if "original" in effects:
+            notes.append("original")
+        else:
+            if "stack" in effects:
+                notes.append("uses stack")
+            if "flags" in effects and not original_flags:
+                notes.append("changes flags")
+            if "flags" not in effects and original_flags:
+                notes.append("flags not set")
+        if note:
+            notes.append(note)
+        if 0 in data:
+            notes.append("has 00")
+        rows.append((lines, data, notes))
+    return rows
+
+
+def optimize(instruction, bits):
+    rows = alternatives(instruction, bits)
+    if len(rows) < 2:
+        print("  No equivalent forms known for this instruction.")
+        return
+    base = len(rows[0][1])
+    rows.sort(key=lambda row: len(row[1]))
+    table = [("size", "vs", "bytes", "instructions", "notes")] + [
+        (str(len(data)), "=" if len(data) == base else f"{len(data) - base:+d}",
+         data.hex(" ").upper(), "; ".join(lines), ", ".join(notes))
+        for lines, data, notes in rows]
+    widths = [max(len(row[i]) for row in table) for i in range(4)]
+    print("\nEquivalent forms, shortest first:")
+    for row in table:
+        print(f"  {row[0]:>{widths[0]}}  {row[1]:>{widths[1]}}  {row[2]:<{widths[2]}}  "
+              f"{row[3]:<{widths[3]}}  {row[4]}".rstrip())
+
+
+def program(data, rows):
+    width = max(len(row[1]) for row in rows if row[0] is not None) * 3
+    for offset, code, text in rows:
+        if offset is None:
+            print(f"{code}:")
+        else:
+            mark = "  <- 00" if 0 in code else ""
+            print(f"  {offset:4x}  {code.hex(' ').upper():<{width}} {text}{mark}")
+    print(f"\n{data.hex(' ').upper()}  ({len(data)} bytes)")
+    print('"' + "".join(f"\\x{b:02x}" for b in data) + '"')
+    nulls = [f"{i:#x}" for i, b in enumerate(data) if b == 0]
+    if nulls:
+        print(f"00 bytes at offset{'s' if len(nulls) > 1 else ''} {', '.join(nulls)}")
+
+
+def suggest(source, bits):
+    """For each instruction, show the shortest equivalent and the shortest one without 00."""
+    found, saved = [], 0
+    for statement in statements(source):
+        if not candidates(statement, bits):
+            continue
+        original, *others = alternatives(statement, bits)
+        picks = []
+        shortest = min(others, key=lambda row: len(row[1]), default=None)
+        if shortest and len(shortest[1]) < len(original[1]):
+            picks.append(shortest)
+            saved += len(original[1]) - len(shortest[1])
+        clean = [row for row in others if 0 not in row[1]]
+        if 0 in original[1] and clean:
+            best = min(clean, key=lambda row: len(row[1]))
+            if best not in picks:
+                picks.append(best)
+        if picks:
+            found.append((statement, original, picks))
+    print()
+    if not found:
+        print("No shorter or 00-free forms known for these instructions.")
+        return
+    print("Shorter or 00-free forms (-o):")
+    for statement, original, picks in found:
+        print(f"  {statement}  ({len(original[1])} bytes{', has 00' if 0 in original[1] else ''})")
+        for lines, data, notes in picks:
+            change = len(data) - len(original[1])
+            print(f"      {'; '.join(lines)}  ->  {data.hex(' ').upper()}  "
+                  f"({len(data)} bytes, {'=' if not change else f'{change:+d}'})"
+                  + (f"  {', '.join(notes)}" if notes else ""))
+    if saved:
+        print(f"Up to {saved} byte{'s' if saved != 1 else ''} shorter in total.")
+
+
+def show(source, bits, optimizing):
+    data, listing = build(source, bits)
+    rows = disassembly(listing)
+    if sum(row[0] is not None for row in rows) == 1 and len(statements(source)) == 1:
+        print(f"{data.hex(' ').upper()}  ({len(data)} byte{'s' if len(data) != 1 else ''})")
+        describe(data, bits)
+        if optimizing:
+            optimize(statements(source)[0], bits)
+    else:
+        program(data, rows)
+        if optimizing:
+            suggest(source, bits)
 
 
 def table():
@@ -62,7 +334,12 @@ def table():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bits", choices=(16, 32, 64), type=int, default=64)
-    parser.add_argument("instruction", nargs="*", help="quoted Intel-syntax instruction, or 'table'")
+    parser.add_argument("-o", "--optimize", action="store_true",
+                        help="also list equivalent instruction sequences and compare their sizes")
+    parser.add_argument("-f", "--file", metavar="FILE",
+                        help="assemble a whole file ('-' for stdin); labels, comments and directives allowed")
+    parser.add_argument("instruction", nargs="*",
+                        help="quoted Intel-syntax instructions separated by ';', or 'table'")
     args = parser.parse_args()
 
     def lookup(line):
@@ -70,12 +347,14 @@ def main():
         if line.lower() == "table":
             table()
         else:
-            data = encode(line, args.bits)
-            print(f"{data.hex(' ').upper()}  ({len(data)} byte{'s' if len(data) != 1 else ''})")
-            describe(data, args.bits)
+            check(line)
+            show(line, args.bits, args.optimize)
 
     try:
-        if args.instruction:
+        if args.file:
+            source = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+            show(source, args.bits, args.optimize)
+        elif args.instruction:
             lookup(" ".join(args.instruction))
         else:
             if sys.stdin.isatty():
@@ -83,7 +362,7 @@ def main():
                     import readline  # noqa: F401  (line editing and history)
                 except ImportError:
                     pass
-                print(f"x86-{args.bits} Intel syntax. Enter an instruction, table, or quit.")
+                print(f"x86-{args.bits} Intel syntax. Enter instructions (separate several with ;), table, or quit.")
             while True:
                 try:
                     line = input("asm> " if sys.stdin.isatty() else "")
