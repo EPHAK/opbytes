@@ -29,6 +29,20 @@ $ opbytes 'xor esi, esi; push rsi; mov rdi, rsp'
 
 Use `-f FILE` (or `-f -` for stdin) to assemble a whole file. Comments, labels and directives such as `.string` are allowed there.
 
+## Bad bytes
+
+`--bad` takes the bytes a challenge forbids, such as `00,0a,48`. Instructions that contain them are marked, and opbytes lists equivalent forms without them.
+
+```console
+$ opbytes --bad 48 'mov rdi, rsp'
+48 89 E7  (3 bytes)
+
+Has 48. Equivalent forms without 48:
+    2  54 5F  push rsp; pop rdi  (uses stack)
+```
+
+With several instructions or a file, every instruction that contains a bad byte gets its shortest clean replacement, or `no replacement known`.
+
 ## Equivalent forms
 
 `-o` lists other instruction sequences that leave the destination register with the same value, sorted by size. Each form is assembled, so the bytes shown are real. The notes say how a form differs from the original: whether it uses the stack, changes or skips the flags, and whether it contains `00` bytes.
@@ -47,4 +61,4 @@ Equivalent forms, shortest first:
      8  +1  B8 FF FF FF 3B C1 E8 18  mov eax, 0x3bffffff; shr eax, 24  changes flags
 ```
 
-With several instructions or a file, `-o` lists the shortest form and the shortest form without `00` for each instruction it knows. It covers constants loaded into a register, zeroing idioms, register copies, `add`/`sub` by 1 or 128, and `cmp reg, 0`. Run the tests with `python3 -m unittest discover -s tests`. They also execute every form on x86-64 Linux and check that it matches the original.
+With several instructions or a file, `-o` lists the shortest form and the shortest form without `00` (or the `--bad` bytes) for each instruction it knows. It covers constants loaded into a register, zeroing idioms, register copies, `add`/`sub` by 1 or 128, and `cmp reg, 0`. Run the tests with `python3 -m unittest discover -s tests`. They also execute every form on x86-64 Linux and check that it matches the original.

@@ -16,10 +16,10 @@ opbytes = importlib.util.module_from_spec(spec)
 loader.exec_module(opbytes)
 
 
-def output(source, bits=64, optimizing=False):
+def output(source, bits=64, optimizing=False, bad=None):
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
-        opbytes.show(source, bits, optimizing)
+        opbytes.show(source, bits, optimizing, bad)
     return buffer.getvalue()
 
 
@@ -79,6 +79,40 @@ class Optimizer(unittest.TestCase):
         self.assertEqual(opbytes.candidates("syscall", 64), [])
 
 
+class BadBytes(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(opbytes.byteset("00,0a 48"), {0, 0x0A, 0x48})
+        self.assertEqual(opbytes.byteset("\\x00\\x0a"), {0, 0x0A})
+        for text in ("zz", "1ff", ""):
+            with self.assertRaises(Exception):
+                opbytes.byteset(text)
+
+    def test_clean_forms_avoid_every_bad_byte(self):
+        for bad in ({0}, {0, 0x0A}, {0, 0x48}, {0xFF}, {0, 0xFF, 0xFE}):
+            for instruction in ("mov eax, 10", "mov rax, 59", "mov rdi, rsp", "mov eax, 0x10ff",
+                                "mov rax, 0x68732f6e69622f", "xor rax, rax"):
+                for lines, data, notes in opbytes.alternatives(instruction, 64, bad)[1:]:
+                    hit = opbytes.found(data, bad)
+                    self.assertEqual(bool(hit), any(n.startswith("has ") for n in notes))
+
+    def test_single_instruction(self):
+        text = output("mov rdi, rsp", bad={0x48})
+        self.assertIn("Has 48. Equivalent forms without 48:", text)
+        self.assertIn("54 5F  push rsp; pop rdi", text)
+        self.assertIn("No equivalent form without it is known.", output("syscall", bad={0x05}))
+
+    def test_program(self):
+        text = output("mov rax, 59; mov rdi, rsp; syscall", bad={0, 0x48})
+        self.assertIn("mov rdi,rsp  <- 48", text)
+        self.assertIn("Bad bytes at 0x0 (48), 0x4 (00), 0x5 (00), 0x6 (00), 0x7 (48)", text)
+        self.assertIn("push 59; pop rax  ->  6A 3B 58", text)
+        self.assertIn("push rsp; pop rdi  ->  54 5F", text)
+
+    def test_unfixable_listed(self):
+        text = output("mov rax, 0x68732f6e69622f; nop", bad={0, 0x48})
+        self.assertIn("mov rax, 0x68732f6e69622f  (no replacement known)", text)
+
+
 @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64",
                      "runs generated code natively")
 class Equivalence(unittest.TestCase):
@@ -89,7 +123,9 @@ class Equivalence(unittest.TestCase):
              "mov r12d, 1", "mov rax, 0x68732f6e69622f", "mov eax, 0x10ff",
              "mov rcx, 0x7fffffff", "mov rax, 0x80000000", "mov rdi, -0x80000000",
              "mov rdi, rbx", "mov esi, ebx", "mov r9, r14", "add rbx, 1", "sub ecx, -1",
-             "add r10, -1", "sub rcx, 128", "add ax, 128", "cmp eax, 0"]
+             "add r10, -1", "sub rcx, 128", "add ax, 128", "cmp eax, 0", "mov eax, 10",
+             "mov ebx, 0xff00ff"]
+    BAD = [opbytes.NULL, {0, 0x0A}, {0, 0x48}, {0xFF}, {0, 0xFF, 0xFE}]
     START = ["0x1111111111111111", "0xa2a2a2a2a2a2a2a2", "0x3333333333333333",
              "0xc4c4c4c4c4c4c4c4", None, "0x5555555555555555", "0xe6e6e6e6e6e6e6e6",
              "0x7777777777777777"] + [f"0x{n:x}{n:x}{n:x}{n:x}{n:x}{n:x}{n:x}{n:x}" for n in
@@ -115,10 +151,13 @@ class Equivalence(unittest.TestCase):
             for instruction in self.CASES:
                 index = opbytes.REGISTERS[instruction.split()[1].rstrip(",")][0]
                 destination = opbytes.GPRS[index][0]
-                rows = opbytes.alternatives(instruction, 64)
-                self.assertGreater(len(rows), 1, instruction)
-                expected = self.result(folder, f"f{count}", rows[0][0], destination)
-                for lines, data, notes in rows[1:]:
+                forms = {}
+                for bad in self.BAD:
+                    rows = opbytes.alternatives(instruction, 64, bad)
+                    forms.update((tuple(lines), None) for lines, data, notes in rows[1:])
+                self.assertTrue(forms, instruction)
+                expected = self.result(folder, f"f{count}", [instruction], destination)
+                for lines in forms:
                     count += 1
                     with self.subTest(instruction=instruction, form="; ".join(lines)):
                         self.assertEqual(self.result(folder, f"f{count}", lines, destination), expected)

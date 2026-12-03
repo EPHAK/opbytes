@@ -98,6 +98,7 @@ SIZES = (64, 32, 16, 8)
 REGISTERS = {name: (index, SIZES[k]) for index, names in enumerate(GPRS)
              for k, name in enumerate(names)}
 NO_FLAGS = {"mov", "movabs", "lea", "push", "pop"}
+NULL = frozenset({0})
 
 
 def register(text, bits):
@@ -124,7 +125,7 @@ def fmt(value):
     return str(value) if -256 < value < 256 else hex(value)
 
 
-def loads(index, value, bits):
+def loads(index, value, bits, bad):
     """Ways to leave the whole register holding value. Each is (instructions, effects, note)."""
     full = 64 if bits == 64 else 32
     wide, r32 = reg(index, full), reg(index, 32)
@@ -152,26 +153,31 @@ def loads(index, value, bits):
             out += [([f"or {reg(index, width)}, -1"], {"flags"}, ""),
                     ([zero, f"dec {reg(index, width)}"], {"flags"}, "")]
 
-    # Build the constant without 00 bytes in the immediate.
+    # Build the constant from an immediate without bad bytes.
     size = 32 if value < 1 << 32 else 64
     target, mask, raw = reg(index, size), (1 << size) - 1, value.to_bytes(size // 8, "little")
-    if 0 in raw and value:
+    if value and any(b in bad for b in raw):
         inverted = value ^ mask
-        if 0 not in inverted.to_bytes(size // 8, "little"):
-            out.append(([f"mov {target}, {fmt(inverted)}", f"not {target}"], {"nullfree"}, ""))
+        if not any(b in bad for b in inverted.to_bytes(size // 8, "little")):
+            out.append(([f"mov {target}, {fmt(inverted)}", f"not {target}"], {"clean"}, ""))
         elif size == 32:
-            key = int.from_bytes(bytes(0xfe if b == 0xff else 0xff for b in raw), "little")
-            out.append(([f"mov {target}, {fmt(value ^ key)}", f"xor {target}, {fmt(key)}"],
-                        {"flags", "nullfree"}, ""))
+            keys = [next((k for k in range(255, 0, -1) if k not in bad and b ^ k not in bad), None)
+                    for b in raw]
+            if None not in keys:
+                key = int.from_bytes(bytes(keys), "little")
+                out.append(([f"mov {target}, {fmt(value ^ key)}", f"xor {target}, {fmt(key)}"],
+                            {"flags", "clean"}, ""))
         lead = len(raw) - len(raw.rstrip(b"\0"))
-        if lead:
+        fill = next((f for f in range(255, 0, -1) if f not in bad), None)
+        if lead and fill:
             shift = 8 * lead
-            out.append(([f"mov {target}, {fmt((value << shift | (1 << shift) - 1) & mask)}",
-                         f"shr {target}, {shift}"], {"flags", "nullfree"}, ""))
+            low = int.from_bytes(bytes([fill]) * lead, "little")
+            out.append(([f"mov {target}, {fmt((value << shift | low) & mask)}",
+                         f"shr {target}, {shift}"], {"flags", "clean"}, ""))
     return out
 
 
-def candidates(instruction, bits):
+def candidates(instruction, bits, bad=NULL):
     """Instruction sequences with the same effect on the destination register."""
     match = re.fullmatch(r"\s*([a-zA-Z]+)\s+([^,]+?)\s*,\s*(.+?)\s*", instruction)
     if bits == 16 or not match:
@@ -187,11 +193,11 @@ def candidates(instruction, bits):
     if size >= 32:
         mask = (1 << size) - 1
         if op in ("mov", "movabs") and value is not None:
-            return loads(index, value & mask, bits)
+            return loads(index, value & mask, bits, bad)
         if op in ("xor", "sub") and source == target or op == "and" and value == 0:
-            return loads(index, 0, bits)
+            return loads(index, 0, bits, bad)
         if op == "or" and value == -1:
-            return loads(index, mask, bits)
+            return loads(index, mask, bits, bad)
 
     out = []
     if op == "mov" and source and source[1] == size == full:
@@ -210,17 +216,27 @@ def candidates(instruction, bits):
     return out
 
 
-def alternatives(instruction, bits):
+def found(data, bad):
+    return sorted({b for b in data if b in bad})
+
+
+def names(values, sep=" "):
+    return sep.join(f"{b:02X}" for b in sorted(values))
+
+
+def alternatives(instruction, bits, bad=NULL):
     """Assemble each candidate. Return rows of (instructions, bytes, notes), original first."""
     op = instruction.split()[0].lower()
     original_flags = op not in NO_FLAGS
     rows, seen = [], set()
-    for lines, effects, note in [([instruction.strip()], {"original"} | ({"flags"} if original_flags else set()), "")] + candidates(instruction, bits):
+    for lines, effects, note in [([instruction.strip()], {"original"} | ({"flags"} if original_flags else set()), "")] + candidates(instruction, bits, bad):
         try:
             data = assemble(lines, bits)
         except ValueError:
+            if "original" in effects:
+                return []
             continue
-        if data in seen or "nullfree" in effects and 0 in data:
+        if data in seen or "clean" in effects and found(data, bad):
             continue
         seen.add(data)
         notes = []
@@ -235,14 +251,14 @@ def alternatives(instruction, bits):
                 notes.append("flags not set")
         if note:
             notes.append(note)
-        if 0 in data:
-            notes.append("has 00")
+        if found(data, bad):
+            notes.append(f"has {names(found(data, bad))}")
         rows.append((lines, data, notes))
     return rows
 
 
-def optimize(instruction, bits):
-    rows = alternatives(instruction, bits)
+def optimize(instruction, bits, bad):
+    rows = alternatives(instruction, bits, bad)
     if len(rows) < 2:
         print("  No equivalent forms known for this instruction.")
         return
@@ -259,68 +275,108 @@ def optimize(instruction, bits):
               f"{row[3]:<{widths[3]}}  {row[4]}".rstrip())
 
 
-def program(data, rows):
+def program(data, rows, bad):
     width = max(len(row[1]) for row in rows if row[0] is not None) * 3
     for offset, code, text in rows:
         if offset is None:
             print(f"{code}:")
         else:
-            mark = "  <- 00" if 0 in code else ""
+            mark = f"  <- {names(found(code, bad))}" if found(code, bad) else ""
             print(f"  {offset:4x}  {code.hex(' ').upper():<{width}} {text}{mark}")
     print(f"\n{data.hex(' ').upper()}  ({len(data)} bytes)")
     print('"' + "".join(f"\\x{b:02x}" for b in data) + '"')
-    nulls = [f"{i:#x}" for i, b in enumerate(data) if b == 0]
-    if nulls:
-        print(f"00 bytes at offset{'s' if len(nulls) > 1 else ''} {', '.join(nulls)}")
+    hits = [(i, b) for i, b in enumerate(data) if b in bad]
+    if hits and bad == NULL:
+        print(f"00 bytes at offset{'s' if len(hits) > 1 else ''} {', '.join(f'{i:#x}' for i, b in hits)}")
+    elif hits:
+        print("Bad bytes at " + ", ".join(f"{i:#x} ({b:02X})" for i, b in hits))
 
 
-def suggest(source, bits):
-    """For each instruction, show the shortest equivalent and the shortest one without 00."""
-    found, saved = [], 0
+def replacements(source, bits, bad, optimizing):
+    """Per instruction: with -o the shortest form and the shortest clean one; otherwise only
+    the shortest clean form for instructions that contain bad bytes."""
+    rows, saved, stuck = [], 0, []
     for statement in statements(source):
-        if not candidates(statement, bits):
+        try:
+            original, *others = alternatives(statement, bits, bad)
+        except ValueError:
             continue
-        original, *others = alternatives(statement, bits)
         picks = []
         shortest = min(others, key=lambda row: len(row[1]), default=None)
-        if shortest and len(shortest[1]) < len(original[1]):
+        if optimizing and shortest and len(shortest[1]) < len(original[1]):
             picks.append(shortest)
             saved += len(original[1]) - len(shortest[1])
-        clean = [row for row in others if 0 not in row[1]]
-        if 0 in original[1] and clean:
-            best = min(clean, key=lambda row: len(row[1]))
-            if best not in picks:
-                picks.append(best)
+        clean = [row for row in others if not found(row[1], bad)]
+        if found(original[1], bad):
+            if clean:
+                best = min(clean, key=lambda row: len(row[1]))
+                if best not in picks:
+                    picks.append(best)
+            else:
+                stuck.append(statement)
         if picks:
-            found.append((statement, original, picks))
+            rows.append((statement, original, picks))
+    return rows, saved, stuck
+
+
+def suggest(source, bits, bad, optimizing):
+    rows, saved, stuck = replacements(source, bits, bad, optimizing)
     print()
-    if not found:
-        print("No shorter or 00-free forms known for these instructions.")
+    if optimizing:
+        title = f"Shorter or {names(bad, '/')}-free forms (-o)"
+    else:
+        title = f"Forms without {names(bad)} (--bad)"
+    if not rows and not stuck:
+        print(f"{title}: none known for these instructions.")
         return
-    print("Shorter or 00-free forms (-o):")
-    for statement, original, picks in found:
-        print(f"  {statement}  ({len(original[1])} bytes{', has 00' if 0 in original[1] else ''})")
+    print(f"{title}:")
+    for statement, original, picks in rows:
+        hit = found(original[1], bad)
+        print(f"  {statement}  ({len(original[1])} bytes{f', has {names(hit)}' if hit else ''})")
         for lines, data, notes in picks:
             change = len(data) - len(original[1])
             print(f"      {'; '.join(lines)}  ->  {data.hex(' ').upper()}  "
                   f"({len(data)} bytes, {'=' if not change else f'{change:+d}'})"
                   + (f"  {', '.join(notes)}" if notes else ""))
+    for statement in stuck:
+        print(f"  {statement}  (no replacement known)")
     if saved:
         print(f"Up to {saved} byte{'s' if saved != 1 else ''} shorter in total.")
 
 
-def show(source, bits, optimizing):
+def avoid(instruction, data, bits, bad):
+    """--bad on one instruction: list forms without the bad bytes."""
+    hit = found(data, bad)
+    if not hit:
+        print(f"  No bad bytes ({names(bad)}).")
+        return
+    clean = sorted((row for row in alternatives(instruction, bits, bad)[1:]
+                    if not found(row[1], bad)), key=lambda row: len(row[1]))
+    if not clean:
+        print(f"\nHas {names(hit)}. No equivalent form without {'it' if len(hit) == 1 else 'them'} is known.")
+        return
+    print(f"\nHas {names(hit)}. Equivalent forms without {names(bad)}:")
+    width = max(len(data.hex(" ")) for lines, data, notes in clean)
+    for lines, data, notes in clean:
+        print(f"  {len(data):>3}  {data.hex(' ').upper():<{width}}  {'; '.join(lines)}"
+              + (f"  ({', '.join(notes)})" if notes else ""))
+
+
+def show(source, bits, optimizing=False, bad=None):
     data, listing = build(source, bits)
     rows = disassembly(listing)
     if sum(row[0] is not None for row in rows) == 1 and len(statements(source)) == 1:
+        statement = statements(source)[0]
         print(f"{data.hex(' ').upper()}  ({len(data)} byte{'s' if len(data) != 1 else ''})")
         describe(data, bits)
         if optimizing:
-            optimize(statements(source)[0], bits)
+            optimize(statement, bits, bad or NULL)
+        elif bad:
+            avoid(statement, data, bits, bad)
     else:
-        program(data, rows)
-        if optimizing:
-            suggest(source, bits)
+        program(data, rows, bad or NULL)
+        if optimizing or bad:
+            suggest(source, bits, bad or NULL, optimizing)
 
 
 def table():
@@ -331,11 +387,24 @@ def table():
         print(f"{reg:<8}" + "".join(f"  31 {0xc0 + src * 8 + dst:02X} " for src in range(8)))
 
 
+def byteset(text):
+    tokens = [t for t in re.split(r"[\s,]+", text.replace("\\x", " ")) if t]
+    try:
+        values = frozenset(int(t, 16) for t in tokens)
+    except ValueError:
+        values = None
+    if not values or max(values) > 255:
+        raise argparse.ArgumentTypeError("give hex bytes such as 00,0a,48")
+    return values
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bits", choices=(16, 32, 64), type=int, default=64)
     parser.add_argument("-o", "--optimize", action="store_true",
                         help="also list equivalent instruction sequences and compare their sizes")
+    parser.add_argument("--bad", metavar="BYTES", type=byteset,
+                        help="bytes to avoid, e.g. 00,0a,48: flag them and list forms without them")
     parser.add_argument("-f", "--file", metavar="FILE",
                         help="assemble a whole file ('-' for stdin); labels, comments and directives allowed")
     parser.add_argument("instruction", nargs="*",
@@ -348,12 +417,12 @@ def main():
             table()
         else:
             check(line)
-            show(line, args.bits, args.optimize)
+            show(line, args.bits, args.optimize, args.bad)
 
     try:
         if args.file:
             source = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
-            show(source, args.bits, args.optimize)
+            show(source, args.bits, args.optimize, args.bad)
         elif args.instruction:
             lookup(" ".join(args.instruction))
         else:
