@@ -17,7 +17,9 @@ def run(args, source=None):
     result = subprocess.run(args, input=source, text=True, capture_output=True,
                             env={**os.environ, "LC_ALL": "C"})
     if result.returncode or result.stderr.strip():
-        reason = result.stderr.strip().replace("{standard input}:", "").strip()
+        lines = (re.sub(r"^\{standard input\}:(?:\d+:)?\s*", "", line).strip()
+                 for line in result.stderr.splitlines())
+        reason = "\n".join(line for line in lines if line and line != "Assembler messages:")
         raise ValueError(reason or f"{args[0]} failed")
     return result.stdout
 
@@ -77,6 +79,10 @@ def main():
             lookup(" ".join(args.instruction))
         else:
             if sys.stdin.isatty():
+                try:
+                    import readline  # noqa: F401  (line editing and history)
+                except ImportError:
+                    pass
                 print(f"x86-{args.bits} Intel syntax. Enter an instruction, table, or quit.")
             while True:
                 try:
