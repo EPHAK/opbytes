@@ -98,7 +98,7 @@ SIZES = (64, 32, 16, 8)
 REGISTERS = {name: (index, SIZES[k]) for index, names in enumerate(GPRS)
              for k, name in enumerate(names)}
 NO_FLAGS = {"mov", "movabs", "lea", "push", "pop"}
-NULL = frozenset({0})
+NONE = frozenset()
 
 
 def register(text, bits):
@@ -153,7 +153,7 @@ def loads(index, value, bits, bad):
             out += [([f"or {reg(index, width)}, -1"], {"flags"}, ""),
                     ([zero, f"dec {reg(index, width)}"], {"flags"}, "")]
 
-    # Build the constant from an immediate without bad bytes.
+    # Build the constant from an immediate without bad bytes (only with --bad).
     size = 32 if value < 1 << 32 else 64
     target, mask, raw = reg(index, size), (1 << size) - 1, value.to_bytes(size // 8, "little")
     if value and any(b in bad for b in raw):
@@ -177,7 +177,7 @@ def loads(index, value, bits, bad):
     return out
 
 
-def candidates(instruction, bits, bad=NULL):
+def candidates(instruction, bits, bad=NONE):
     """Instruction sequences with the same effect on the destination register."""
     match = re.fullmatch(r"\s*([a-zA-Z]+)\s+([^,]+?)\s*,\s*(.+?)\s*", instruction)
     if bits == 16 or not match:
@@ -224,7 +224,7 @@ def names(values, sep=" "):
     return sep.join(f"{b:02X}" for b in sorted(values))
 
 
-def alternatives(instruction, bits, bad=NULL):
+def alternatives(instruction, bits, bad=NONE):
     """Assemble each candidate. Return rows of (instructions, bytes, notes), original first."""
     op = instruction.split()[0].lower()
     original_flags = op not in NO_FLAGS
@@ -286,9 +286,7 @@ def program(data, rows, bad):
     print(f"\n{data.hex(' ').upper()}  ({len(data)} bytes)")
     print('"' + "".join(f"\\x{b:02x}" for b in data) + '"')
     hits = [(i, b) for i, b in enumerate(data) if b in bad]
-    if hits and bad == NULL:
-        print(f"00 bytes at offset{'s' if len(hits) > 1 else ''} {', '.join(f'{i:#x}' for i, b in hits)}")
-    elif hits:
+    if hits:
         print("Bad bytes at " + ", ".join(f"{i:#x} ({b:02X})" for i, b in hits))
 
 
@@ -323,7 +321,7 @@ def suggest(source, bits, bad, optimizing):
     rows, saved, stuck = replacements(source, bits, bad, optimizing)
     print()
     if optimizing:
-        title = f"Shorter or {names(bad, '/')}-free forms (-o)"
+        title = f"Shorter or {names(bad, '/')}-free forms (-o)" if bad else "Shorter forms (-o)"
     else:
         title = f"Forms without {names(bad)} (--bad)"
     if not rows and not stuck:
@@ -332,14 +330,15 @@ def suggest(source, bits, bad, optimizing):
     print(f"{title}:")
     for statement, original, picks in rows:
         hit = found(original[1], bad)
-        print(f"  {statement}  ({len(original[1])} bytes{f', has {names(hit)}' if hit else ''})")
+        print(f"  yours: {statement}  ->  {original[1].hex(' ').upper()}  "
+              f"({len(original[1])} bytes{f', has {names(hit)}' if hit else ''})")
         for lines, data, notes in picks:
             change = len(data) - len(original[1])
-            print(f"      {'; '.join(lines)}  ->  {data.hex(' ').upper()}  "
+            print(f"    try: {'; '.join(lines)}  ->  {data.hex(' ').upper()}  "
                   f"({len(data)} bytes, {'=' if not change else f'{change:+d}'})"
                   + (f"  {', '.join(notes)}" if notes else ""))
     for statement in stuck:
-        print(f"  {statement}  (no replacement known)")
+        print(f"  yours: {statement}  (no replacement known)")
     if saved:
         print(f"Up to {saved} byte{'s' if saved != 1 else ''} shorter in total.")
 
@@ -363,6 +362,7 @@ def avoid(instruction, data, bits, bad):
 
 
 def show(source, bits, optimizing=False, bad=None):
+    bad = frozenset(bad or ())
     data, listing = build(source, bits)
     rows = disassembly(listing)
     if sum(row[0] is not None for row in rows) == 1 and len(statements(source)) == 1:
@@ -370,13 +370,13 @@ def show(source, bits, optimizing=False, bad=None):
         print(f"{data.hex(' ').upper()}  ({len(data)} byte{'s' if len(data) != 1 else ''})")
         describe(data, bits)
         if optimizing:
-            optimize(statement, bits, bad or NULL)
+            optimize(statement, bits, bad)
         elif bad:
             avoid(statement, data, bits, bad)
     else:
-        program(data, rows, bad or NULL)
+        program(data, rows, bad)
         if optimizing or bad:
-            suggest(source, bits, bad or NULL, optimizing)
+            suggest(source, bits, bad, optimizing)
 
 
 def table():
